@@ -24,7 +24,7 @@ import shutil
 import subprocess
 import tempfile
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 LOG = logging.getLogger("bridge.sheet")
 
@@ -297,10 +297,41 @@ def _short(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+def _rounded_mask(size, radius: int):
+    """圆角矩形蒙版（RGBA）。"""
+    mask = Image.new("L", size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, size[0] - 1, size[1] - 1],
+                                           radius=radius, fill=255)
+    return mask
+
+
+def _draw_page(canvas, im, box_w, box_h, x, y, radius=14):
+    """把一个页面画成「带阴影的白纸」：外圈柔和阴影 + 圆角 + 白底 + 内容。"""
+    thumb = _fit(im, box_w, box_h)
+    card = Image.new("RGBA", (box_w, box_h), (0, 0, 0, 0))
+    mask = _rounded_mask((box_w, box_h), radius)
+    paper = Image.new("RGBA", (box_w, box_h), (255, 255, 255, 255))
+    # 内容居中
+    px = (box_w - thumb.width) // 2
+    py = (box_h - thumb.height) // 2
+    paper.paste(thumb, (px, py))
+    card.paste(paper, (0, 0), mask)
+
+    # 阴影：模糊的圆角矩形
+    shadow = Image.new("RGBA", (box_w + 40, box_h + 40), (0, 0, 0, 0))
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        [20, 24, 20 + box_w, 24 + box_h], radius=radius, fill=(28, 34, 48, 90))
+    shadow = shadow.filter(ImageFilter.GaussianBlur(12))
+    canvas.alpha_composite(shadow, (x - 20, y - 18))
+    canvas.alpha_composite(card, (x, y))
+
+
 def build_card_preview(attachments, out_path: str, size=(1200, 480), max_pages: int = 5) -> bool:
     """卡片顶部横幅用的预览图：1200x480 ≈ 2.5:1（贴合模板里 100dp 高的横幅）。
 
-    单个 PDF 并排前 5 页；多个文件则每个文件各取第 1 页（最多 5 格）并标上文件名。
+    设计：浅灰渐变底 + 一行「带阴影的纸张」封面拼图，**不再画方框和说明文字**
+    ——横幅在卡片里只有 100dp 高，小字根本看不清，只留画面更干净。
+    单个 PDF 取前 5 页；多个文件则每个文件各取第 1 页（最多 5 张）。
     """
     if not attachments:
         return False
@@ -308,36 +339,49 @@ def build_card_preview(attachments, out_path: str, size=(1200, 480), max_pages: 
     cells, total_pages = collect_pages(attachments, max_pages)
     if not cells:
         return False
+    images = [im for im, _ in cells]
+    n = len(images)
 
-    canvas = Image.new("RGB", (W2, H2), (255, 255, 255))
-    draw = ImageDraw.Draw(canvas)
-    n = len(cells)
-    pad, gap = 24, 12
-    has_label = any(lbl for _, lbl in cells)
-    label_h = 24 if has_label else 0
-    cell_w = (W2 - pad * 2 - gap * (n - 1)) // n
-    cell_h = H2 - pad * 2 - 26 - label_h
-    for idx, (im, label) in enumerate(cells):
-        x = pad + idx * (cell_w + gap)
-        draw.rounded_rectangle([x, pad, x + cell_w, pad + cell_h], radius=10,
-                               fill=(255, 255, 255), outline=(226, 229, 233), width=2)
-        thumb = _fit(im, cell_w - 12, cell_h - 12)
-        canvas.paste(thumb, (x + (cell_w - thumb.width) // 2,
-                            pad + (cell_h - thumb.height) // 2 + 2))
-        if label:
-            _draw_text(draw, (x + 2, pad + cell_h + 4), label, 14, (120, 126, 133))
+    # 背景：淡灰竖向渐变（比纯白有层次，也和卡片白底区分开）
+    canvas = Image.new("RGBA", (W2, H2), (255, 255, 255, 255))
+    top_c, bottom_c = (246, 247, 250), (232, 235, 241)
+    grad = Image.new("RGB", (1, H2))
+    gd = ImageDraw.Draw(grad)
+    for y in range(H2):
+        t = y / max(1, H2 - 1)
+        gd.point((0, y), tuple(int(top_c[i] + (bottom_c[i] - top_c[i]) * t) for i in range(3)))
+    canvas.paste(grad.resize((W2, H2)), (0, 0))
 
-    total_files = len([a for a in attachments if getattr(a, "path", "")]) or len(attachments)
-    if total_files > 1:
-        note = f"{total_files} 个文件，共 {total_pages} 页，每份取第 1 页"
-    elif total_pages > 1:
-        note = f"共 {total_pages} 页" + (f"，预览前 {len(cells)} 页" if len(cells) < total_pages else "")
-    else:
-        note = "第 1 页"
+    margin_x, gap_y = 56, 40
+    avail_w = W2 - margin_x * 2 - 26 * (n - 1)
+    avail_h = H2 - gap_y * 2
 
-    _draw_text(draw, (pad + 2, H2 - 22), note, 16, (140, 146, 153))
-    canvas.save(out_path, "PNG", optimize=True)
-    LOG.info("卡片预览图已生成 %s (%dx%d, %d 格)", os.path.basename(out_path), W2, H2, n)
+    # 先按「高度占满」算宽度，总量超了再一起缩
+    aspects = [max(0.2, im.width / max(1, im.height)) for im in images]
+    target_h = float(avail_h)
+    total_w = sum(target_h * a for a in aspects) + 26 * (n - 1)
+    if total_w > avail_w:
+        target_h *= avail_w / total_w
+
+    widths = [max(40, int(round(target_h * a))) for a in aspects]
+    real_total = sum(widths) + 26 * (n - 1)
+    x = (W2 - real_total) // 2
+    box_h = int(round(target_h))
+
+    # 多张时错落一点（中间高、两边略低），看起来像一叠纸而不是网格
+    for idx, im in enumerate(images):
+        w = widths[idx]
+        h = box_h
+        if n >= 3:
+            off = int(round(abs(idx - (n - 1) / 2) * 10))     # 越靠边越矮一点
+            h = max(60, box_h - off * 2)
+            w = max(40, int(round(h * aspects[idx])))
+        y = (H2 - h) // 2
+        _draw_page(canvas, im, w, h, x, y)
+        x += w + 26
+
+    canvas.convert("RGB").save(out_path, "PNG", optimize=True)
+    LOG.info("卡片预览图已生成 %s (%dx%d, %d 张)", os.path.basename(out_path), W2, H2, n)
     return True
 
 
