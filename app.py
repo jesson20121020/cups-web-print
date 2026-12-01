@@ -236,12 +236,175 @@ JOB_TERMINAL_STATES = {'completed', 'failed', 'timeout', 'unknown', 'error', 'ca
 # 任务总数硬上限：超过时丢弃最旧的已终止任务，防止 print_jobs 无限增长
 JOB_MAX_COUNT = 200
 
+# 打印监控的兜底硬上限：正常任务都按 CUPS 真实终态退出，这个只是防止
+# 「CUPS 永远查不到状态」时监控线程无限跑。旧版是 10 分钟到点就写 timeout，
+# 19 页的小册子打了 536 秒，长一点的任务明明成功了也会被标成超时。
+MAX_MONITOR_SECONDS = 3 * 60 * 60
+
 
 def _sanitize_job(job):
-    """返回不含内部绝对路径的 job 副本，避免向客户端泄露 actual_print_file"""
+    """返回不含内部绝对路径的 job 副本，避免向客户端泄露 actual_print_file
+
+    顺手补上「还剩多少页」这类前端直接用得到的派生字段（不用前端自己算）。
+    """
     j = dict(job)
     j.pop('actual_print_file', None)
+    total = int(j.get('pages_total') or 0)
+    done = int(j.get('pages_done') or 0)
+    if total:
+        j['pages_left'] = max(0, total - done)
     return j
+
+
+# ---------- 页数 / 进度（按页算，不再按秒估）----------
+def count_pdf_pages(path):
+    """PDF 页数：pdfinfo 优先，pikepdf 兜底，都失败返回 0。"""
+    if not path or not os.path.exists(path):
+        return 0
+    try:
+        out = subprocess.run(['pdfinfo', path], capture_output=True, text=True,
+                             timeout=20, env={**os.environ, 'LC_ALL': 'C'}).stdout
+        m = re.search(r'^Pages:\s+(\d+)', out, re.M)
+        if m:
+            return int(m.group(1))
+    except Exception as e:
+        logger.debug(f"pdfinfo 取页数失败：{path} - {e}")
+    try:
+        import pikepdf
+        with pikepdf.open(path) as pdf:
+            return len(pdf.pages)
+    except Exception as e:
+        logger.debug(f"pikepdf 取页数失败：{path} - {e}")
+    return 0
+
+
+# 每页耗时经验值（秒）：只用来在 CUPS 还没报出页数时给个「大概打了几页」的估算，
+# 一旦 CUPS 报出真实页数就以 CUPS 为准。线程安全由 print_jobs_lock 之外的单写保证，
+# 这里用一个带锁的小 dict。
+_page_speed = {}
+_page_speed_lock = threading.Lock()
+DEFAULT_SECONDS_PER_PAGE = 28.0     # TS3380 彩色 A4 实测约 28 秒/页（job 109：19 页 536 秒）
+
+
+def _page_speed_key(printer_name, color_mode):
+    return f"{printer_name}|{color_mode or 'color'}"
+
+
+def get_seconds_per_page(printer_name, color_mode):
+    with _page_speed_lock:
+        return _page_speed.get(_page_speed_key(printer_name, color_mode),
+                               DEFAULT_SECONDS_PER_PAGE)
+
+
+def learn_seconds_per_page(printer_name, color_mode, seconds, pages):
+    """任务完成后用真实耗时/页数更新经验值（指数滑动平均，权重 0.4）。"""
+    try:
+        seconds = float(seconds or 0)
+        pages = int(pages or 0)
+    except (TypeError, ValueError):
+        return
+    if seconds <= 0 or pages <= 0:
+        return
+    per_page = seconds / pages
+    # 离谱值（比如只打了 1 页但等了 10 分钟）不要污染经验值
+    if not (2 <= per_page <= 300):
+        return
+    key = _page_speed_key(printer_name, color_mode)
+    with _page_speed_lock:
+        old = _page_speed.get(key)
+        _page_speed[key] = per_page if old is None else old * 0.6 + per_page * 0.4
+    logger.info(f"每页耗时经验值更新：{key} = {_page_speed[key]:.1f}s/页")
+
+
+def _cups_ipp_endpoint():
+    """CUPS 的 IPP 地址（默认本机 631；带 CUPS_SERVER 时按它来）"""
+    server = (os.environ.get('CUPS_SERVER') or '').strip()
+    if not server:
+        return 'localhost', 631
+    server = server.replace('ipp://', '').replace('ipps://', '').replace('http://', '')
+    server = server.rstrip('/')
+    if ':' in server:
+        host, _, port = server.partition(':')
+        try:
+            return host, int(port.split('/')[0])
+        except ValueError:
+            return host, 631
+    return server.split('/')[0], 631
+
+
+def get_cups_job_info(printer_name, cups_job_id):
+    """问 CUPS 这个任务现在到哪儿了（真实状态 + 真实已出纸页数）。拿不到返回 {}"""
+    if cups_job_id is None:
+        return {}
+    try:
+        from ipp_job import get_job_attributes
+    except ImportError as e:
+        logger.debug(f"ipp_job 模块不可用：{e}")
+        return {}
+    host, port = _cups_ipp_endpoint()
+    return get_job_attributes(printer_name, cups_job_id, host=host, port=port, timeout=4)
+
+
+def _queue_position(printer_name, cups_job_id):
+    """当前任务在队列里的位置（前面还有几个任务）；取不到返回 None。"""
+    try:
+        result = _lpstat(['-o', printer_name])
+        if result.returncode != 0:
+            return None
+        ids = []
+        for line in result.stdout.split('\n'):
+            m = re.match(rf'{re.escape(printer_name)}-(\d+)\s', line.strip())
+            if m:
+                ids.append(int(m.group(1)))
+        current = int(cups_job_id)
+        if current not in ids:
+            return None
+        return sorted(ids).index(current)
+    except Exception:
+        return None
+
+
+def job_pages_done(job, cups_info):
+    """已打印页数：CUPS 报的真实值优先，其次按耗时估算。
+
+    Returns:
+        (done_pages, source)  source: 'cups' | 'estimate' | 'none'
+    """
+    total = int(job.get('pages_total') or 0)
+    try:
+        from ipp_job import sheets_done
+    except ImportError:
+        sheets_done = None
+
+    if cups_info and sheets_done:
+        sheets, impressions = sheets_done(cups_info)
+        # 双面打印时 sheets 只有页数的一半，用 impressions（面数）跟 PDF 页数对齐
+        done = max(impressions, sheets)
+        if done > 0:
+            return (min(done, total) if total else done), 'cups'
+
+    # CUPS 还没报页数（刚开打/驱动不上报）：按耗时估一个，别让进度条卡在 0
+    est = _estimate_pages(job)
+    if est > 0:
+        return est, 'estimate'
+    return 0, 'none'
+
+
+def _estimate_pages(job):
+    """按「已耗时 / 每页耗时经验值」估已打印页数（永远不超过总页数-1）。"""
+    total = int(job.get('pages_total') or 0)
+    started = job.get('pages_started_at')
+    if not total or not started:
+        return 0
+    try:
+        elapsed = max(0.0, time.time() - float(started))
+    except (TypeError, ValueError):
+        return 0
+    per_page = get_seconds_per_page(job.get('printer'), job.get('color_mode'))
+    est = int(elapsed // per_page)
+    if est <= 0:
+        return 0
+    return min(est, max(0, total - 1))
 
 
 # ---------- 打印任务历史持久化（覆盖安装/重启后仍能看到历史）----------
@@ -448,6 +611,17 @@ def _recommend_ipp_queue(current_printer_name):
         return None
 
 
+# 打印完成后「只是提示、不算失败」的 printer-state-reasons
+BENIGN_PRINTER_REASONS = {
+    'none', 'none-warnings', 'report-on-success',
+    'processing-to-stop-point', 'job-completed',
+    'marker-supply-low', 'marker-supply-low-warning',
+    'marker-waste-almost-full',
+    'output-area-almost-full',
+    'connecting-to-device',
+}
+
+
 def _check_printer_after_job(printer_name, timeout=5):
     """
     打印任务"完成"后回查打印机真实状态
@@ -505,10 +679,14 @@ def _check_printer_after_job(printer_name, timeout=5):
             return fallback
 
         # 4. 判断是否有错误
+        #    注意（2026-12-01）：任务已经打完出纸，打印机这时候报的「墨水余量低 /
+        #    出纸区快满」这类提示性 reason 不能算打印失败 —— 旧版一刀切会把它标成
+        #    failed，用户明明拿到了 19 页纸却看到「打印失败」。
         reasons = result.get('printer_state_reasons', []) or []
         state = result.get('printer_state')
-        is_normal = (reasons == ['none'] or reasons == [])
-        has_error = (not is_normal) or (state == 'stopped')
+        real_reasons = [r for r in reasons if r not in BENIGN_PRINTER_REASONS]
+        has_error = bool(real_reasons) or (state == 'stopped')
+        reasons = real_reasons
 
         # 5. 翻译成中文
         reasons_cn = []
@@ -1653,7 +1831,21 @@ def submit_print_job(filepath, printer_name, color_mode='mono', duplex='one-side
                     'progress': 0
                 }
             return job_id, False
-        
+
+        # 总页数 = 实际要打的 PDF 页数（页范围已抽取好）× 份数
+        # 有它前端才能显示「已打印 7 / 19 页 · 剩余 12 页」，而不是一个凭空跳的百分比
+        try:
+            pages_per_copy = count_pdf_pages(actual_print_file)
+        except Exception as e:
+            logger.debug(f"统计页数失败：{e}")
+            pages_per_copy = 0
+        try:
+            copies_int = max(1, int(copies or 1))
+        except (TypeError, ValueError):
+            copies_int = 1
+        pages_total = pages_per_copy * copies_int if pages_per_copy else 0
+        logger.info(f"任务页数：单份 {pages_per_copy} 页 × {copies_int} 份 = {pages_total} 页")
+
         # 构建lp命令
         cmd = ['lp', '-d', printer_name, '-n', str(copies)]
 
@@ -1789,7 +1981,12 @@ def submit_print_job(filepath, printer_name, color_mode='mono', duplex='one-side
                 'status': 'submitted' if result.returncode == 0 else 'failed',
                 'message': result.stdout if result.returncode == 0 else result.stderr,
                 'timestamp': datetime.now().isoformat(),
-                'progress': 0
+                'progress': 0,
+                # 页数进度：pages_total 提交时就算好（pdfinfo），
+                # pages_done 由监控线程按 CUPS 真实页数刷新
+                'pages_total': pages_total,
+                'pages_done': 0,
+                'pages_source': 'none',
             }
 
         if result.returncode == 0:
@@ -1878,27 +2075,37 @@ def get_job_final_state(printer_name, cups_job_id):
 
 
 def monitor_job_progress(job_id, cups_job_id, printer_name):
-    """
-    监控打印任务进度（根据队列位置）
+    """监控打印任务：以 CUPS 的真实任务状态 + 真实页数为准。
 
-    每秒检查任务是否在 CUPS 队列中：
-    - 不在队列：任务完成
-    - 在队列中且为最小 job ID：处于队首，开始处理计时
-    - 在队列中但不是最小 job ID：排队等待
-    - 最大监控时间：10 分钟
+    旧版是靠「任务还在不在队列里 + 已经过了多少秒」猜进度（min(90, elapsed)），
+    于是：
+      * 19 页的小册子打了 536 秒，进度条一直停在 90%，也看不到打了几页；
+      * 10 分钟到点就写 timeout，长一点的任务明明打完了也被标成超时。
+
+    现在每轮向 CUPS 查 Get-Job-Attributes（ipp_job.py）：
+      - job-state=completed/canceled/aborted  → 真实终态，写回任务后退出
+      - job-state=processing/pending/held/stopped → 用 job-media-sheets-completed
+        （双面用 job-impressions-completed）刷新「已打印 x / N 页 · 剩余 N-x 页」
+      - CUPS 查不到（重启/队列被清空/远程队列） → 退回老的 lpstat 队列判断
+    硬上限只用来兜底（3 小时），正常任务都是按 CUPS 终态退出的，不再"到点判失败"。
     """
     start_time = time.time()
     processing_start_time = None
-    max_monitor_time = 10 * 60
+    last_done = 0
+    last_done_at = time.time()
+    last_cups_done = 0
+    cups_moved_at = time.time()
+    last_hint_at = 0.0
+    legacy_mode = False
 
     while True:
         with print_jobs_lock:
             if job_id not in print_jobs:
                 logger.debug(f"任务 {job_id} 不存在，停止监控")
                 break
-            job_status = print_jobs[job_id].get('status')
+            job = dict(print_jobs[job_id])
 
-        if job_status == 'cancelled':
+        if (job.get('status') or '') == 'cancelled':
             logger.debug(f"任务 {job_id} 已取消，停止监控")
             break
 
@@ -1907,139 +2114,240 @@ def monitor_job_progress(job_id, cups_job_id, printer_name):
             break
 
         elapsed_time = time.time() - start_time
-
-        if elapsed_time >= max_monitor_time:
+        if elapsed_time >= MAX_MONITOR_SECONDS:
             with print_jobs_lock:
                 if job_id in print_jobs:
                     print_jobs[job_id]['status'] = 'timeout'
-                    print_jobs[job_id]['progress'] = 50
-                    print_jobs[job_id]['message'] = f'监控超时（已运行{int(elapsed_time/60)}分钟）'
-            logger.warning(f"任务 {job_id} 超时")
+                    print_jobs[job_id]['message'] = (
+                        f'监控超时（已运行 {int(elapsed_time / 60)} 分钟仍未拿到 CUPS 终态，'
+                        '请到 CUPS 队列确认）')
+            logger.warning(f"任务 {job_id} 监控超时")
             break
 
         try:
-            queue_result = _lpstat(['-o', printer_name])
+            cups_info = get_cups_job_info(printer_name, cups_job_id)
+            state = (cups_info or {}).get('job-state-name')
 
-            job_in_queue = (
-                queue_result.returncode == 0 and
-                any(line.strip().startswith(f"{printer_name}-{cups_job_id} ")
-                    for line in queue_result.stdout.split('\n'))
-            )
+            if not state:
+                # CUPS 查不到（旧 CUPS/远程队列/重启）→ 退回队列判断
+                legacy_mode = True
+                cups_info = {}
 
-            if job_in_queue:
-                # 解析队列中所有 CUPS job ID
-                all_ids = []
-                for line in queue_result.stdout.split('\n'):
-                    m = re.match(rf'{re.escape(printer_name)}-(\d+)\s', line.strip())
-                    if m:
-                        all_ids.append(int(m.group(1)))
-
-                current_cups_id = int(cups_job_id)
-                is_front = all_ids and current_cups_id == min(all_ids)
-
-                if is_front:
-                    # 队首：开始或继续处理计时
-                    if processing_start_time is None:
-                        processing_start_time = time.time()
-                    processing_elapsed = time.time() - processing_start_time
-                    progress = min(90, int(processing_elapsed))
-                    # 卡在队首却打不出来时（典型：USB 打印机断电/线松/ipp-usb 没起来），
-                    # 每 10 秒查一次 CUPS 状态，把真实原因写进任务信息，别只显示“打印中 90%”
-                    printer_hint = None
-                    if processing_elapsed >= 20 and int(processing_elapsed) % 10 == 0:
-                        printer_hint = get_cups_unreachable_reason(printer_name)
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'processing'
-                            print_jobs[job_id]['progress'] = progress
-                            if printer_hint:
-                                print_jobs[job_id]['message'] = f'打印机无响应，任务仍在队列（修好后会自动打印）：{printer_hint}'
-                            else:
-                                print_jobs[job_id]['message'] = f'打印中... ({progress}%)'
-                    logger.debug(f"任务 {job_id} 正在打印，进度：{progress}%")
-                else:
-                    # 排队中：重置处理计时，显示前方任务数
-                    processing_start_time = None
-                    sorted_ids = sorted(all_ids)
-                    position = sorted_ids.index(current_cups_id)
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'queued'
-                            print_jobs[job_id]['progress'] = 0
-                            print_jobs[job_id]['message'] = f'排队中（前方 {position} 个任务）'
-                    logger.debug(f"任务 {job_id} 排队中，前方 {position} 个任务")
-            else:
-                # 任务不在活动队列：确认最终状态（可能完成、被取消或被中止）
-                final_state = get_job_final_state(printer_name, cups_job_id)
-                if final_state == 'completed':
-                    if processing_start_time is None:
-                        processing_start_time = start_time
-                    total_time = int(time.time() - processing_start_time)
-                    # ★ 新增：打印任务"完成"后回查打印机真实状态
-                    # 防止 cnijbe2 假成功、ipp 假成功等情况
-                    error_info = _check_printer_after_job(printer_name)
-                    # ★ 墨盒估算：记录打印页数供后续估算
-                    try:
-                        with print_jobs_lock:
-                            job = print_jobs.get(job_id, {})
-                            pages = int(job.get('copies', 1)) * 1  # 简化：copies 已经是份数 × pages；这里用 job.copies 直接
-                        color_mode = (job.get('color_mode') or 'mono') if 'job' in dir() else 'mono'
-                        # 用打印机的 URI 作 key
-                        from ipp_client import record_print_pages
-                        printer_uri = get_printer_uri(printer_name) or printer_name
-                        # 估算页数（保守用 copies × 1，因为 PDF 的页数较难实时拿）
-                        if error_info and not error_info.get('has_error'):
-                            # 任务真正成功才记录（避免卡纸的任务污染估算）
-                            record_print_pages(printer_uri, pages, color_mode)
-                    except Exception as e:
-                        logger.debug(f"记录墨盒估算页数失败: {e}")
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'completed'
-                            print_jobs[job_id]['progress'] = 100
-                            if error_info and error_info.get('has_error'):
-                                # 打印虽然退出了 CUPS 队列，但打印机有错误
-                                # 例如：cnijbe2 假成功、E04 卡纸但 cnijbe2 不知情等
-                                print_jobs[job_id]['status'] = 'failed'
-                                print_jobs[job_id]['progress'] = 0
-                                print_jobs[job_id]['message'] = (
-                                    f'打印完成但打印机报告错误：'
-                                    f'{" / ".join(error_info["reasons_cn"])} '
-                                    f'({", ".join(error_info["reasons"])})'
-                                )
-                                print_jobs[job_id]['printer_errors'] = error_info
-                            else:
-                                print_jobs[job_id]['message'] = f'打印完成 (耗时{total_time}秒)'
-                    logger.info(f"任务 {job_id} 已完成，错误回查：{error_info}")
-                    cleanup_temp_file(job_id)
-                elif final_state == 'cancelled':
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'cancelled'
-                            print_jobs[job_id]['progress'] = 0
-                            print_jobs[job_id]['message'] = '打印任务已被取消，请检查打印机'
-                    logger.info(f"任务 {job_id} 已被取消")
-                elif final_state == 'failed':
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'failed'
-                            print_jobs[job_id]['progress'] = 0
-                            print_jobs[job_id]['message'] = '打印任务已中止，请检查打印机状态'
-                    logger.warning(f"任务 {job_id} 已中止")
-                else:
-                    with print_jobs_lock:
-                        if job_id in print_jobs:
-                            print_jobs[job_id]['status'] = 'unknown'
-                            print_jobs[job_id]['progress'] = 0
-                            print_jobs[job_id]['message'] = '打印状态无法确认，请查看打印机输出'
-                    logger.warning(f"任务 {job_id} 状态无法确认（可能 CUPS 重启或队列被清空）")
+            # ---------------- CUPS 真实终态 ----------------
+            if state == 'completed':
+                _finalize_job_success(job_id, job, printer_name,
+                                      processing_start_time, start_time)
                 break
+            if state == 'canceled':
+                with print_jobs_lock:
+                    if job_id in print_jobs:
+                        print_jobs[job_id]['status'] = 'cancelled'
+                        print_jobs[job_id]['message'] = '打印任务已被取消，请检查打印机'
+                logger.info(f"任务 {job_id} 已被取消（CUPS job-state=canceled）")
+                break
+            if state == 'aborted':
+                reasons = cups_info.get('job-state-reasons') or ''
+                with print_jobs_lock:
+                    if job_id in print_jobs:
+                        print_jobs[job_id]['status'] = 'failed'
+                        print_jobs[job_id]['message'] = (
+                            f'打印任务被中止（{reasons}），请检查打印机状态')
+                logger.warning(f"任务 {job_id} 已中止：{reasons}")
+                break
+
+            if state in ('processing', 'pending', 'held', 'stopped'):
+                if state == 'processing' and processing_start_time is None:
+                    # 第一次看到 processing：记下开工时间，作为「按页耗时估算」的起点
+                    processing_start_time = time.time()
+                    with print_jobs_lock:
+                        if job_id in print_jobs:
+                            if not print_jobs[job_id].get('pages_started_at'):
+                                print_jobs[job_id]['pages_started_at'] = processing_start_time
+                            job = dict(print_jobs[job_id])
+
+                done, source = job_pages_done(job, cups_info)
+                total = int(job.get('pages_total') or 0)
+                if source == 'cups':
+                    if done > last_cups_done:
+                        last_cups_done, cups_moved_at = done, time.time()
+                    elif time.time() - cups_moved_at > 90:
+                        # CUPS 报的页数 90 秒没动：多半是驱动只在收尾才上报，
+                        # 这时用耗时估算把进度条推起来（页面上会标「估算」）
+                        est = _estimate_pages(job)
+                        if est > done:
+                            done, source = est, 'estimate'
+                if done > last_done:
+                    last_done, last_done_at = done, time.time()
+                queue_pos = None if state == 'processing' else _queue_position(
+                    printer_name, cups_job_id)
+                print_pct = int(round(done * 100.0 / total)) if total else min(
+                    95, int((time.time() - (processing_start_time or start_time)) / 6))
+
+                # 卡住不动（打印机断电/线松/E04 卡纸没清）→ 把真实原因写进消息
+                printer_hint = None
+                if time.time() - last_done_at >= 60 and time.time() - last_hint_at >= 15:
+                    last_hint_at = time.time()
+                    printer_hint = get_cups_unreachable_reason(printer_name)
+
+                with print_jobs_lock:
+                    if job_id in print_jobs:
+                        print_jobs[job_id]['pages_done'] = done
+                        print_jobs[job_id]['pages_source'] = source
+                        if state == 'processing':
+                            print_jobs[job_id]['status'] = 'processing'
+                        else:
+                            print_jobs[job_id]['status'] = 'queued'
+                        if state != 'processing' and queue_pos is not None:
+                            # 排队中：显示前面还有几个任务，别写成"打印中 0/19 页"
+                            print_jobs[job_id]['progress'] = 0
+                            msg = f'排队中（前方 {queue_pos} 个任务）'
+                            if total:
+                                msg += f' · 共 {total} 页'
+                        elif total:
+                            print_jobs[job_id]['progress'] = max(0, min(99, print_pct))
+                            left = max(0, total - done)
+                            mark = '（估算）' if source == 'estimate' else ''
+                            msg = f'打印中... 已打印 {done}/{total} 页{mark}，剩余 {left} 页'
+                        else:
+                            print_jobs[job_id]['progress'] = 0
+                            msg = f'打印中... 已耗时 {int(time.time() - (processing_start_time or start_time))} 秒'
+                        if printer_hint:
+                            msg = f'{msg}；打印机无响应（修好后会自动继续）：{printer_hint}'
+                        print_jobs[job_id]['message'] = msg
+                logger.debug(f"任务 {job_id} {state}，已打印 {last_done}/{total} 页（{source}）")
+                time.sleep(2)
+                continue
+
+            # ---------------- 老逻辑兜底（拿不到 IPP 状态时）----------------
+            if legacy_mode:
+                queue_result = _lpstat(['-o', printer_name])
+                job_in_queue = (
+                    queue_result.returncode == 0 and
+                    any(line.strip().startswith(f"{printer_name}-{cups_job_id} ")
+                        for line in queue_result.stdout.split('\n'))
+                )
+                if job_in_queue:
+                    all_ids = []
+                    for line in queue_result.stdout.split('\n'):
+                        m = re.match(rf'{re.escape(printer_name)}-(\d+)\s', line.strip())
+                        if m:
+                            all_ids.append(int(m.group(1)))
+                    current_cups_id = int(cups_job_id)
+                    is_front = all_ids and current_cups_id == min(all_ids)
+                    if is_front:
+                        if processing_start_time is None:
+                            processing_start_time = time.time()
+                            with print_jobs_lock:
+                                if job_id in print_jobs and not print_jobs[job_id].get('pages_started_at'):
+                                    print_jobs[job_id]['pages_started_at'] = processing_start_time
+                                if job_id in print_jobs:
+                                    job = dict(print_jobs[job_id])
+                        done, source = job_pages_done(job, {})
+                        total = int(job.get('pages_total') or 0)
+                        with print_jobs_lock:
+                            if job_id in print_jobs:
+                                print_jobs[job_id]['status'] = 'processing'
+                                print_jobs[job_id]['pages_done'] = done
+                                print_jobs[job_id]['pages_source'] = source
+                                if total:
+                                    print_jobs[job_id]['progress'] = max(0, min(99, int(round(done * 100.0 / total))))
+                                    print_jobs[job_id]['message'] = (
+                                        f'打印中... 已打印 {done}/{total} 页'
+                                        f'{"（估算）" if source == "estimate" else ""}，'
+                                        f'剩余 {max(0, total - done)} 页')
+                                else:
+                                    print_jobs[job_id]['message'] = (
+                                        f'打印中... 已耗时 {int(time.time() - processing_start_time)} 秒')
+                    else:
+                        processing_start_time = None
+                        sorted_ids = sorted(all_ids)
+                        position = sorted_ids.index(current_cups_id)
+                        with print_jobs_lock:
+                            if job_id in print_jobs:
+                                print_jobs[job_id]['status'] = 'queued'
+                                print_jobs[job_id]['message'] = f'排队中（前方 {position} 个任务）'
+                else:
+                    final_state = get_job_final_state(printer_name, cups_job_id)
+                    if final_state == 'completed':
+                        _finalize_job_success(job_id, job, printer_name,
+                                              processing_start_time, start_time)
+                    elif final_state == 'cancelled':
+                        with print_jobs_lock:
+                            if job_id in print_jobs:
+                                print_jobs[job_id]['status'] = 'cancelled'
+                                print_jobs[job_id]['message'] = '打印任务已被取消，请检查打印机'
+                    elif final_state == 'failed':
+                        with print_jobs_lock:
+                            if job_id in print_jobs:
+                                print_jobs[job_id]['status'] = 'failed'
+                                print_jobs[job_id]['message'] = '打印任务已中止，请检查打印机状态'
+                    else:
+                        with print_jobs_lock:
+                            if job_id in print_jobs:
+                                print_jobs[job_id]['status'] = 'unknown'
+                                print_jobs[job_id]['message'] = '打印状态无法确认，请查看打印机输出'
+                    logger.info(f"任务 {job_id} 队列判断终态：{final_state}")
+                    break
 
         except Exception as e:
             logger.error(f"监控任务进度失败：{e}")
-            time.sleep(10)
+            time.sleep(5)
         else:
-            time.sleep(1)
+            time.sleep(2)
+
+
+def _finalize_job_success(job_id, job, printer_name, processing_start_time, start_time):
+    """任务按 CUPS 终态=completed 收尾：回查打印机、记墨盒页数、写终态。"""
+    total_time = int(time.time() - (processing_start_time or start_time))
+    error_info = _check_printer_after_job(printer_name)
+    pages_total = int(job.get('pages_total') or 0)
+
+    # 墨盒估算：这次真的印了多少页（以前固定按 1 页记，误差很大）
+    try:
+        from ipp_client import record_print_pages
+        color_mode = job.get('color_mode') or 'mono'
+        printer_uri = get_printer_uri(printer_name) or printer_name
+        pages_to_record = pages_total or int(job.get('copies') or 1)
+        if not (error_info and error_info.get('has_error')):
+            record_print_pages(printer_uri, pages_to_record, color_mode)
+        if pages_total:
+            learn_seconds_per_page(printer_name, color_mode, total_time, pages_total)
+    except Exception as e:
+        logger.debug(f"记录墨盒估算页数失败: {e}")
+
+    with print_jobs_lock:
+        if job_id not in print_jobs:
+            return
+        j = print_jobs[job_id]
+        # 页数：以 CUPS 记的真实页数为准，没有总页数时至少不要把 done 清 0
+        cups_done, _ = job_pages_done(j, {})
+        if pages_total:
+            j['pages_done'] = pages_total
+            j['pages_source'] = 'cups'
+            j['progress'] = 100
+        elif cups_done:
+            j['pages_done'] = cups_done
+            j['pages_source'] = 'cups'
+            j['progress'] = 100
+
+        if error_info and error_info.get('has_error'):
+            # 打印虽然退出队列，但打印机报告了真实故障（卡纸/缺纸/门开）
+            j['status'] = 'failed'
+            j['progress'] = 0
+            j['message'] = (
+                f'打印完成但打印机报告错误：'
+                f'{" / ".join(error_info["reasons_cn"])} '
+                f'({", ".join(error_info["reasons"])})'
+            )
+            j['printer_errors'] = error_info
+        else:
+            j['status'] = 'completed'
+            if pages_total:
+                j['message'] = f'打印完成：{pages_total} 页（耗时 {total_time} 秒）'
+            else:
+                j['message'] = f'打印完成 (耗时{total_time}秒)'
+    logger.info(f"任务 {job_id} 已完成，页数 {pages_total}，错误回查：{error_info}")
+    cleanup_temp_file(job_id)
 
 
 def cleanup_temp_file(job_id):

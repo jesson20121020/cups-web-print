@@ -1988,15 +1988,23 @@
                             </div>
                         </div>
                         
-                        ${job.progress !== undefined && job.progress > 0 ? `
+                        ${(job.pages_total > 0 || (job.progress !== undefined && job.progress > 0)) ? `
                         <div class="mb-2">
                             <div class="flex justify-between items-center mb-1">
-                                <span class="text-xs text-gray-500">打印进度</span>
-                                <span class="text-xs font-medium text-blue-600">${job.progress}%</span>
+                                <span class="text-xs text-gray-500">${job.pages_total > 0 ? '打印进度（按页）' : '打印进度'}</span>
+                                <span class="text-xs font-medium text-blue-600">
+                                    ${job.pages_total > 0 ? `${job.pages_done || 0} / ${job.pages_total} 页 · ${job.progress || 0}%` : `${job.progress}%`}
+                                </span>
                             </div>
                             <div class="w-full bg-gray-200 rounded-full h-2">
-                                <div class="${getProgressColor(job.progress)} h-2 rounded-full transition-all" style="width: ${job.progress}%"></div>
+                                <div class="${getProgressColor(job.progress || 0)} h-2 rounded-full transition-all" style="width: ${Math.min(100, Math.max(0, job.progress || 0))}%"></div>
                             </div>
+                            ${job.pages_total > 0 ? `
+                            <div class="flex justify-between items-center mt-1">
+                                <span class="text-xs text-gray-400">已打印 ${job.pages_done || 0} 页${job.pages_source === 'estimate' ? '（估算）' : ''}</span>
+                                <span class="text-xs text-gray-400">剩余 ${job.pages_left !== undefined ? job.pages_left : Math.max(0, job.pages_total - (job.pages_done || 0))} 页</span>
+                            </div>
+                            ` : ''}
                         </div>
                         ` : ''}
 
@@ -2027,6 +2035,12 @@
                                     <span class="text-gray-500 w-20">打印份数:</span>
                                     <span class="text-gray-800">${job.copies}</span>
                                 </div>
+                                ${job.pages_total > 0 ? `
+                                <div class="flex">
+                                    <span class="text-gray-500 w-20">总页数:</span>
+                                    <span class="text-gray-800">${job.pages_total} 页${job.pages_total && job.pages_done ? `（已印 ${job.pages_done} 页）` : ''}</span>
+                                </div>
+                                ` : ''}
                                 <div class="flex">
                                     <span class="text-gray-500 w-20">镜像打印:</span>
                                     <span class="text-gray-800">${job.mirror ? '是' : '否'}</span>

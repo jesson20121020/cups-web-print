@@ -19,6 +19,7 @@ import subprocess
 import time
 
 from .bot import Attachment, Pending
+from .sheet import count_pages
 
 LOG = logging.getLogger("bridge.group")
 
@@ -242,10 +243,29 @@ class GroupWatcher:
         )
         pending.attachments = atts
         pending.data = None
+        pending.sender_nick = str(msg.get("sender") or "")
+        # 群通道以前完全没统计页数 → 卡片永远显示「已打印 0 / 1」。
+        # 这里和单聊通道对齐：先算总页数、再生成卡片内预览图。
+        try:
+            pending.pages_base = await asyncio.to_thread(count_pages, atts)
+            pending.pages_total = pending.pages_base
+            LOG.info("群里作业页数：%s 页（%d 个文件）", pending.pages_total, len(atts))
+        except Exception as exc:
+            LOG.warning("统计页数失败：%s", exc)
+        try:
+            await self.bot._prepare_preview(pending)
+        except Exception as exc:
+            LOG.warning("生成预览图失败：%s", exc)
+
         key = f"group:{mid}"
         self.bot.pending[key] = pending
         if await self.bot._send_card(pending):
-            LOG.info("已为群里新作业发出打印卡片（%d 个文件）", len(atts))
+            LOG.info("已为群里新作业发出打印卡片（%d 个文件，共 %s 页）",
+                     len(atts), pending.pages_total or "?")
+            if getattr(self.cfg, "preview_sheet", True):
+                task = asyncio.create_task(self.bot._send_preview(pending))
+                self.bot._bg.add(task)
+                task.add_done_callback(self.bot._bg.discard)
         else:
             LOG.warning("卡片发送失败，文件保留在 %s", os.path.dirname(atts[0].path) if atts else "-")
 

@@ -131,13 +131,33 @@ def pdf_page_count(path: str) -> int:
         return 0
 
 
+def office_page_count(path: str) -> int:
+    """docx/pptx/xlsx 的页数：直接读 docProps/app.xml 里的 Pages/Slides/Sheets。
+
+    不转 PDF（LibreOffice 一次几秒），毫秒级；拿不到返回 0，由调用方退回 1 页。
+    """
+    try:
+        import zipfile
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("docProps/app.xml").decode("utf-8", "replace")
+        for key in ("Pages", "Slides", "Sheets"):
+            m = re.search(rf"<{key}>(\d+)</{key}>", xml)
+            if m:
+                return int(m.group(1))
+    except Exception:
+        pass
+    return 0
+
+
 def count_pages(attachments) -> int:
-    """快速统计总页数（PDF 用 pdfinfo，图片算 1 页），不渲染，毫秒级。"""
+    """快速统计总页数（PDF 用 pdfinfo、Office 读 app.xml、图片算 1 页），毫秒级。"""
     total = 0
     for att in attachments:
         ext = os.path.splitext(getattr(att, "path", ""))[1].lower()
         if ext == ".pdf":
             total += pdf_page_count(att.path) or 1
+        elif ext in (".docx", ".pptx", ".xlsx"):
+            total += office_page_count(att.path) or 1
         else:
             total += 1
     return total

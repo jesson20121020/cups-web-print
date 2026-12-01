@@ -81,6 +81,34 @@ def _ext(name: str) -> str:
     return os.path.splitext(name or "")[1].lower()
 
 
+def _absorb_pages(pending, snapshot: dict) -> None:
+    """把 Web 服务返回的任务快照里的页数吸收到 Pending（单一数据源）。"""
+    if not isinstance(snapshot, dict):
+        return
+    try:
+        total = int(snapshot.get("pages_total") or 0)
+    except (TypeError, ValueError):
+        total = 0
+    try:
+        done = int(snapshot.get("pages_done") or 0)
+    except (TypeError, ValueError):
+        done = 0
+    if total:
+        pending.pages_total = total
+    if done or pending.pages_total:
+        pending.pages_done = max(0, done)
+    src = snapshot.get("pages_source")
+    if src:
+        pending.pages_source = str(src)
+    try:
+        pct = int(snapshot.get("progress") or 0)
+    except (TypeError, ValueError):
+        pct = 0
+    if total:
+        pct = max(pct, int(round(pending.pages_done * 100.0 / total)))
+    pending.progress = max(0, min(100, pct))
+
+
 def _human(n: int) -> str:
     if n >= 1024 * 1024:
         return f"{n / 1024 / 1024:.1f}MB"
@@ -120,11 +148,15 @@ class Pending:
         self.busy = False
         self.data = None          # 原始消息体，兜底回复用
         self.card_id = ""         # 互动卡片 outTrackId
-        self.state = "pending"    # pending | printing | done | cancelled | failed
+        self.state = "pending"    # pending | printing | done | cancelled | failed | unknown
         self.progress = 0
         self.sheet_sent = False   # 预览长图是否已发（每批只发一次）
         self.preview_url = ""     # 卡片内预览图的 CDN 地址（钉钉静态资源）
-        self.pages_total = 0      # 总页数（PDF 用 pdfinfo 统计）
+        self.pages_total = 0      # 总页数（单份页数 × 份数）
+        self.pages_base = 0       # 单份页数（份数改了要重算 pages_total）
+        self.pages_done = 0       # 已打印页数（以 Web 服务/CUPS 报的为准）
+        self.pages_source = ""    # cups / estimate / none
+        self.job_state = ""       # Web 服务里的原始状态（submitted/processing/completed…）
         self.curr_file = ""
         self.elapsed = 0
         self.error = ""
@@ -181,23 +213,28 @@ class PrintBotHandler(dingtalk_stream.ChatbotHandler):
             LOG.warning("互动卡片不可用，退回文字卡片：%s", exc)
 
     def _file_detail(self, pending: Pending) -> str:
-        """v8 模板用的「文件」行文案（保留做回滚兼容）。"""
+        """「文件」行文案：几个文件 · 共几页。"""
         n = len(pending.attachments)
-        pages = pending.pages_total or 0
-        if pages > 1:
+        pages = max(0, int(pending.pages_total or 0))
+        if pages > 0:
             return f"{n} 个文件 · 共 {pages} 页"
         return f"{n} 个文件" if n > 1 else "1 个文件"
 
     def _card_view(self, pending: Pending) -> dict:
         """把当前状态渲染成 v10 卡片参数（状态卡）。
 
+        页数一律用 pending.pages_done / pages_total（由 Web 服务 / CUPS 报的真实值），
+        卡片状态严格镜像 cups-web 的任务状态，自己不另外判超时失败 ——
+        2026-11-30 的事故就是：19 页文档实际打了 536 秒、Web 里是「打印完成」，
+        但这边 300 秒一到就自己判 timeout，卡片刻成了「打印失败」，页数还显示 0 / 1。
+
         模板变量（卡片平台 38f3762b…）：
           title          标题
           status_text    状态文案：待确认打印 / 打印中 / 打印成功 / 打印失败 / 已取消
           status_img     状态图标 URL（成功=绿勾、失败=红叉、取消=灰横杠、打印中=蓝、待打印=灰）
           preview_img    顶部横幅：打印预览拼图（多页并排）
-          metric1        富文本「已打印 3 / 6」
-          metric2        富文本「整体进度 30%」
+          metric1        富文本「已打印 7 / 19」（单位在下面 metric2 的剩余页数里）
+          metric2        富文本「整体进度 37%」
           who_trigger    触发用户（发消息的人）
           time_trigger   触发时间（收到文件的时间）
           status_time    状态时间（卡片更新时间，MM-DD HH:MM）
@@ -208,8 +245,8 @@ class PrintBotHandler(dingtalk_stream.ChatbotHandler):
         """
         self._apply_params(pending, {})
         pages = max(0, int(pending.pages_total or 0))
+        done_pages = max(0, min(pages, int(pending.pages_done or 0))) if pages else int(pending.pages_done or 0)
         pct = 0
-        done_pages = 0
         icon = STATUS_ICON["pending"]
         color1, color2 = "common_gray1_color", "common_gray1_color"
 
@@ -217,40 +254,63 @@ class PrintBotHandler(dingtalk_stream.ChatbotHandler):
             status = "打印机离线" if pending.error else "待确认打印"
             btn = "打印机离线" if pending.error else "开始打印"
         elif pending.state == "printing":
-            pct = max(0, min(100, int(pending.progress or 0)))
-            if pages > 0:
+            pct = max(0, min(99, int(pending.progress or 0)))
+            # 页数优先用真实值；只有拿不到真实页数时才按百分比折算
+            if pages and not done_pages:
                 done_pages = max(0, min(pages, round(pct / 100 * pages)))
-            status = f"打印中 {done_pages}/{pages}" if pages else f"打印中 {pct}%"
+            if pages:
+                left = max(0, pages - done_pages)
+                status = f"打印中 {done_pages}/{pages} 页（剩 {left} 页）"
+            else:
+                status = f"打印中 {pct}%"
             icon = STATUS_ICON["printing"]
             btn = f"取消打印({done_pages}/{pages})" if pages else "取消打印"
             color1, color2 = "common_blue1_color", "common_orange1_color"
         elif pending.state == "done":
-            pct, done_pages = 100, pages
+            pct = 100
+            if pages:
+                done_pages = pages
             status = "打印成功"
             icon = STATUS_ICON["ok"]
             btn = "已打印"
             color1 = color2 = "common_green1_color"
         elif pending.state == "failed":
+            # 失败时**保留已打印页数**（打了 12 页才卡纸，就显示 12/19，别清成 0）
             status = "打印失败"
             icon = STATUS_ICON["fail"]
             btn = "打印失败"
             color1 = color2 = "common_red1_color"
+            pct = min(99, int(round(done_pages * 100.0 / pages))) if pages else 0
+        elif pending.state == "unknown":
+            status = "状态待确认"
+            icon = STATUS_ICON["printing"]
+            btn = "状态待确认"
+            color1, color2 = "common_orange1_color", "common_orange1_color"
+            pct = min(99, int(round(done_pages * 100.0 / pages))) if pages else 0
         else:
             status = "已取消"
             icon = STATUS_ICON["cancel"]
             btn = "已取消"
+            pct = min(99, int(round(done_pages * 100.0 / pages))) if pages else 0
 
-        if pending.state == "done":
+        if pending.state in ("done", "failed"):
             duration = _duration_text(pending.elapsed)
-        elif pending.state == "printing":
+        elif pending.state in ("printing", "unknown"):
             started = pending.print_started or pending.created
             duration = _duration_text(time.time() - started)
         else:
             duration = ""
 
         preview = pending.preview_url or self._placeholder_url()
-        metric1 = _metric_html("已打印", f"{done_pages} / {pages or 1}", color1)
-        metric2 = _metric_html("整体进度", f"{pct}%", color2)
+
+        # 没拿到总页数时不要显示「0 / 1」这种假数据，退回百分比
+        if pages:
+            metric1 = _metric_html("已打印", f"{done_pages} / {pages} 页", color1)
+            left = max(0, pages - done_pages)
+            metric2 = _metric_html("整体进度", f"{pct}%　剩 {left} 页", color2)
+        else:
+            metric1 = _metric_html("已打印", "统计中", color1)
+            metric2 = _metric_html("整体进度", f"{pct}%", color2)
 
         return {
             # ---- v10（当前模板）----
@@ -594,7 +654,7 @@ class PrintBotHandler(dingtalk_stream.ChatbotHandler):
 
             # 处理（统计页数 + 生成预览图）；这期间用户可能又发来文件
             try:
-                pending.pages_total = await asyncio.to_thread(count_pages, pending.attachments)
+                pending.pages_base = await asyncio.to_thread(count_pages, pending.attachments)
             except Exception as exc:
                 LOG.warning("统计页数失败：%s", exc)
             pending.preview_url = ""
@@ -755,6 +815,12 @@ class PrintBotHandler(dingtalk_stream.ChatbotHandler):
             pending.copies = override["copies"]
         if "page_range" in override:
             pending.page_range = override["page_range"]
+        # 份数变了，总页数跟着变（卡片上的「x / N 页」才不会算错）
+        if pending.pages_base:
+            try:
+                pending.pages_total = pending.pages_base * max(1, int(pending.copies or 1))
+            except (TypeError, ValueError):
+                pending.pages_total = pending.pages_base
 
     # ------------------------------------------------------------------ 打印
     async def _do_print(self, data, pending: Pending):
@@ -768,9 +834,24 @@ class PrintBotHandler(dingtalk_stream.ChatbotHandler):
         pending.busy = True
         pending.state = "printing"
         pending.print_started = time.time()
+        pending.pages_done = 0
+        pending.progress = 0
         key = pending.key
         self._apply_params(pending, {})
         started = time.time()
+
+        # 总页数：两条入口（单聊 / 群）都要有。缺了就现在补，卡片才不会显示 0 / 1
+        if pending.pages_base:
+            try:
+                pending.pages_total = pending.pages_base * max(1, int(pending.copies or 1))
+            except (TypeError, ValueError):
+                pending.pages_total = pending.pages_base
+        if not pending.pages_total and pending.attachments:
+            try:
+                pending.pages_base = await asyncio.to_thread(count_pages, pending.attachments)
+                LOG.info("打印前统计页数：单份 %s 页", pending.pages_base)
+            except Exception as exc:
+                LOG.warning("统计页数失败：%s", exc)
 
         try:
             health = await asyncio.to_thread(self.pc.health)
@@ -809,13 +890,28 @@ class PrintBotHandler(dingtalk_stream.ChatbotHandler):
             statuses = [(i.get("status") or "").lower() for _, _, i in results]
             ok = bool(statuses) and all(s == "completed" for s in statuses)
             cancelled = pending.cancel_requested or any("cancel" in s for s in statuses)
+            failed = any(s in ("failed", "aborted", "aborted-by-system") for s in statuses)
+            # 页数：以 Web 服务里最后的快照为准（它才是 CUPS 的真实页数）
+            for _, _, info in results:
+                _absorb_pages(pending, info)
             if ok:
                 pending.state = "done"
+                if pending.pages_total:
+                    pending.pages_done = pending.pages_total
+                    pending.progress = 100
             elif cancelled:
                 pending.state = "cancelled"
                 pending.error = "已取消打印"
-            else:
+            elif failed:
                 pending.state = "failed"
+                if not pending.error:
+                    msg = next((i.get("message") for _, _, i in results if i.get("message")), "")
+                    pending.error = msg or "打印失败"
+            else:
+                # 既不是 completed 也不是 failed：**不要自己判失败**。
+                # 卡片显示「状态待确认」，和 Web 服务里的状态保持同一口径。
+                pending.state = "unknown"
+                pending.error = "打印状态待确认（Web 服务还没拿到 CUPS 终态）"
             pending.elapsed = elapsed
             await self._say(pending)
             LOG.info("打印结果 %s：%s", printer, "; ".join(
@@ -827,33 +923,68 @@ class PrintBotHandler(dingtalk_stream.ChatbotHandler):
             pending.busy = False
 
     async def _wait_job(self, pending: Pending, job_id: str, name: str) -> dict:
-        """轮询任务状态，顺便把进度刷到卡片上（最多每 3 秒、进度变化 >=5% 才刷）。"""
-        deadline = time.time() + self.cfg.job_timeout
+        """轮询 Web 服务里的任务快照，把状态和页数实时刷到卡片上。
+
+        关键改动（2026-12-01，19 页文档被误判失败的那个 bug）：
+          * 判终态只看 Web 服务/CUPS 的真实状态，不再「等够 N 秒没结果就算失败」；
+          * 到 job_timeout 时如果任务还在 processing，就继续续期等（最多 3 小时），
+            不再返回 timeout 把成功任务写成失败；
+          * 卡片上的「已打印 x / N 页」用 Web 服务返回的 pages_done / pages_total。
+        """
+        timeout = max(600, int(getattr(self.cfg, "job_timeout", 3600) or 3600))
+        deadline = time.time() + timeout
+        hard_deadline = time.time() + max(timeout, 3 * 3600)
         last = {}
-        last_pct = -1
+        last_pages = -1
+        last_status = ""
         last_ts = 0.0
-        while time.time() < deadline:
+
+        while True:
             if pending.cancel_requested:
                 LOG.info("用户取消，停止等待 job=%s", job_id)
-                return {"status": "cancelled", "message": "用户取消打印"}
+                return dict(last or {}, status="cancelled", message="用户取消打印")
+
             try:
-                last = await asyncio.to_thread(self.pc.job, job_id) or last
+                snap = await asyncio.to_thread(self.pc.job, job_id)
+                if snap:
+                    last = snap
             except Exception as exc:
                 LOG.warning("查询 job 失败: %s", exc)
+            if not last:
+                await asyncio.sleep(2)
+                continue
+
             status = (last.get("status") or "").lower()
-            if status in ("completed", "failed", "cancelled", "canceled"):
+            _absorb_pages(pending, last)
+            pending.curr_file = name
+            pending.job_state = status
+            if status in ("completed", "failed", "cancelled", "canceled", "aborted",
+                          "timeout", "unknown", "error"):
+                # timeout/unknown/error：Web 服务的监控线程已经停了（不会再更新），
+                # 这就是终态口径，直接返回，避免在这边空转到超时。
                 return last
+
             pct = int(last.get("progress") or 0)
             now = time.time()
-            if now - last_ts >= 3 and (pct - last_pct >= 5 or pct >= 95):
-                last_pct, last_ts = pct, now
-                pending.curr_file = name
+            # 页数变了就刷卡片（比按百分比刷更准）；状态变化/每 10 秒也刷一次
+            if (pending.pages_done != last_pages or status != last_status
+                    or now - last_ts >= 10):
+                last_pages, last_status, last_ts = pending.pages_done, status, now
                 pending.progress = pct
                 await self._say(pending)
+
+            if now >= deadline:
+                if status in ("processing", "queued", "submitted") and now < hard_deadline:
+                    # 还在打：续期，别把「慢」当成「失败」
+                    deadline = now + 600
+                    LOG.info("任务 %s 仍在打印（%s，%s/%s 页），继续等待",
+                             job_id, status, pending.pages_done, pending.pages_total)
+                else:
+                    out = dict(last)
+                    out["status"] = "unknown"
+                    out["message"] = "等待超时，Web 服务还没拿到终态"
+                    return out
             await asyncio.sleep(2)
-        last = dict(last or {})
-        last["status"] = "timeout"
-        return last
     # ---------- 卡片文案 ----------
     def _params_line(self, pending: Pending) -> str:
         self._apply_params(pending, {})
@@ -868,7 +999,13 @@ class PrintBotHandler(dingtalk_stream.ChatbotHandler):
         v = self._card_view(pending)
         lines = [v["title"], v["desc"], "", v["file_detail"]]
         if pending.state == "printing":
-            lines.append(f"打印进度 {v['progress']}%")
+            if pending.pages_total:
+                lines.append(f"打印进度 {pending.pages_done}/{pending.pages_total} 页"
+                             f"（{v['progress']}%，剩 {max(0, pending.pages_total - pending.pages_done)} 页）")
+            else:
+                lines.append(f"打印进度 {v['progress']}%")
+        elif pending.state == "unknown":
+            lines.append("打印状态待确认：" + (pending.error or "Web 服务还没拿到终态"))
         elif pending.state == "pending":
             lines.append("回 1 打印 · 0 取消｜/p 改参数 · /status 看状态")
         elif pending.state == "done":

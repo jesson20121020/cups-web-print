@@ -66,7 +66,10 @@ DEFAULTS = {
     # 行为
     "batch_window": 8,
     "pending_ttl": 30,
-    "job_timeout": 300,
+    # 打印任务最长等待时间（秒）。19 页 A4 彩色实测 536 秒，
+    # 原来 300 秒一到就判超时→卡片显示"打印失败"，现在默认 1 小时，
+    # 且超时只表示"停止主动刷新"，不再等于失败。
+    "job_timeout": 3600,
 }
 
 
@@ -88,6 +91,11 @@ class Settings:
         self.group_catchup_seconds = 600
         self.__dict__["allow_user_ids"] = self._as_list(merged.get("allow_user_ids"))
         self.__dict__["allow_group_ids"] = self._as_list(merged.get("allow_group_ids"))
+        # 老配置里存的是 300 秒：对多页文档来说必然误判，统一抬到至少 30 分钟
+        try:
+            self._raw["job_timeout"] = max(1800, int(self._raw.get("job_timeout") or 3600))
+        except (TypeError, ValueError):
+            self._raw["job_timeout"] = 3600
 
     @staticmethod
     def _as_list(v) -> list:
